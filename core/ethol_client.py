@@ -198,20 +198,40 @@ class EtholClient:
             btn.click()
             time.sleep(3)
 
-            # Konfirmasi modal jika ada
+            # Konfirmasi modal jika ada (support Tailwind modal, SweetAlert2, maupun form biasa)
             try:
-                dialog_btns = driver.find_elements(By.CSS_SELECTOR, ".swal2-confirm, .btn-primary, button[type='submit']")
+                dialog_btns = driver.find_elements(
+                    By.XPATH,
+                    "//div[@role='dialog']//button | //div[contains(@class,'swal2')]//button | //button[@type='submit']"
+                )
                 for c_btn in dialog_btns:
                     if c_btn.is_displayed() and c_btn.is_enabled():
                         teks_btn = c_btn.text.strip().lower()
-                        if any(k in teks_btn for k in ["ya", "ok", "simpan", "hadir", "submit", "konfirmasi", "confirm"]):
+                        if any(k in teks_btn for k in ["ya", "ok", "simpan", "hadir", "submit", "konfirmasi", "confirm", "presensi"]):
                             c_btn.click()
-                            time.sleep(2)
+                            time.sleep(3)
                             break
             except Exception:
                 pass
 
-            log(f"Presensi BERHASIL dilakukan untuk: {nama_matkul}!")
+            # Verifikasi apakah tombol presensi sekarang sudah terkunci / disabled
+            try:
+                driver.refresh()
+                time.sleep(3)
+                after_btns = driver.find_elements(By.XPATH, "//button[contains(normalize-space(), 'Presensi') and not(contains(., 'Aturan'))]")
+                if after_btns:
+                    after_dis = after_btns[0].get_attribute("disabled")
+                    after_cls = (after_btns[0].get_attribute("class") or "").lower()
+                    if (after_dis is not None and str(after_dis).lower() in ["true", "disabled"]) or ("lock" in after_cls):
+                        log(f"Presensi TERVERIFIKASI berhasil untuk: {nama_matkul}!")
+                        return True
+                    else:
+                        log(f"PERINGATAN: Tombol presensi {nama_matkul} masih aktif setelah diklik! Kemungkinan presensi belum tercatat.")
+                        return False
+            except Exception as e:
+                log(f"Gagal memverifikasi status setelah klik: {e}")
+
+            log(f"Presensi selesai diklik untuk: {nama_matkul} (verifikasi tidak pasti).")
             return True
         except Exception as e:
             log(f"Gagal melakukan presensi: {e}")

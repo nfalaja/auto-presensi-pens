@@ -4,13 +4,15 @@ PENS Auto Presensi - Unified Main Runner (Local & Cloud)
 """
 
 import sys
+import os
+import json
 import time
 import datetime
 import threading
 import argparse
 
 from core.config import (
-    get_settings, save_settings, load_matkul_list,
+    BASE_DIR, get_settings, save_settings, load_matkul_list,
     TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, OPERA_GX_PATH
 )
 from core.ethol_client import EtholClient, log
@@ -20,7 +22,29 @@ from core.telegram_bot import (
 )
 
 ethol = EtholClient()
-notified_sessions = set()
+NOTIFIED_FILE = os.path.join(BASE_DIR, "notified_sessions.json")
+
+
+def load_notified_sessions():
+    if os.path.exists(NOTIFIED_FILE):
+        try:
+            with open(NOTIFIED_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            pass
+    return set()
+
+
+def save_notified_sessions(sessions):
+    try:
+        # Simpan maksimal 200 sesi terakhir agar file tetap ringan
+        with open(NOTIFIED_FILE, "w", encoding="utf-8") as f:
+            json.dump(list(sessions)[-200:], f)
+    except Exception:
+        pass
+
+
+notified_sessions = load_notified_sessions()
 
 
 def is_active_hours():
@@ -48,6 +72,7 @@ def monitor_loop():
                     key = f"{course['id']}_{course['session_id']}"
                     if key not in notified_sessions:
                         notified_sessions.add(key)
+                        save_notified_sessions(notified_sessions)
                         nama = course["title"]
                         url = course["url"]
 
