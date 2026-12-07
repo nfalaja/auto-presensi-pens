@@ -177,10 +177,29 @@ class EtholClient:
         try:
             driver.get(BASE_URL)
             for k, v in self.cached_cookies.items():
-                driver.add_cookie({"name": k, "value": v, "domain": "ethol.pens.ac.id"})
+                try:
+                    driver.add_cookie({"name": k, "value": v, "domain": "ethol.pens.ac.id", "path": "/"})
+                except Exception:
+                    pass
 
             driver.get(url_matkul)
             time.sleep(3)
+
+            # Jika ter-redirect ke login (cookie tidak valid/expired), login ulang di browser ini
+            if "/mahasiswa" not in driver.current_url:
+                log(f"Sesi tidak valid di browser (URL: {driver.current_url}), melakukan login ulang...")
+                driver.quit()
+                if not self.refresh_session():
+                    return False
+                driver = self.make_driver()
+                driver.get(BASE_URL)
+                for k, v in self.cached_cookies.items():
+                    try:
+                        driver.add_cookie({"name": k, "value": v, "domain": "ethol.pens.ac.id", "path": "/"})
+                    except Exception:
+                        pass
+                driver.get(url_matkul)
+                time.sleep(3)
 
             buttons = driver.find_elements(By.XPATH, "//button[contains(normalize-space(), 'Presensi') and not(contains(., 'Aturan'))]")
             if not buttons:
