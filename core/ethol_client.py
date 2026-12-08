@@ -1,26 +1,21 @@
 # -*- coding: utf-8 -*-
 """
 ETHOL PENS Client
-Mengurus otentikasi CAS SSO, Fast API monitoring, dan eksekusi presensi langsung via API.
+Otentikasi CAS SSO, Fast API monitoring, dan eksekusi presensi langsung via HTTP requests (tanpa browser).
 """
 
 import os
+import re
 import time
 import datetime
 import requests
-from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import NoSuchElementException
-from webdriver_manager.chrome import ChromeDriverManager
 
 from core.config import (
-    BASE_URL, LOGIN_URL, PENS_PASSWORD, PENS_NETID,
-    OPERA_GX_PATH, load_matkul_list, LOG_FILE
+    BASE_URL, PENS_PASSWORD, PENS_NETID,
+    load_matkul_list, LOG_FILE
 )
+
+CAS_LOGIN_URL = "https://login.pens.ac.id/cas/login?service=https%3A%2F%2Fethol.pens.ac.id%2Fapi%2Fauth%2Fcas-callback"
 
 
 def log(msg):
@@ -46,103 +41,47 @@ class EtholClient:
             s.cookies.set(k, v)
         return s
 
-    def make_driver(self):
-        options = Options()
-        if os.name == 'nt' and os.path.exists(OPERA_GX_PATH):
-            options.binary_location = OPERA_GX_PATH
-
-        options.add_argument("--headless=new")
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--window-size=1280,900")
-        options.add_argument("--log-level=3")
-        options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_experimental_option("excludeSwitches", ["enable-logging", "enable-automation"])
-
-        try:
-            if os.name == 'nt':
-                service = Service(ChromeDriverManager(driver_version="155.0.8059.85").install())
-            else:
-                service = Service(ChromeDriverManager().install())
-        except Exception:
-            service = Service()
-
-        driver = webdriver.Chrome(service=service, options=options)
-        driver.implicitly_wait(5)
-        return driver
-
     def refresh_session(self):
-        """Melakukan login ke CAS SSO PENS dan memperbarui cookie session + nomor mahasiswa"""
-        log("Memperbarui sesi login CAS PENS...")
-        driver = self.make_driver()
+        """Login langsung ke CAS SSO PENS via HTTP requests (< 2 detik, tanpa browser)."""
+        log("Memperbarui sesi login CAS PENS via HTTP...")
+        s = requests.Session()
         try:
-            driver.get(LOGIN_URL)
+            r = s.get(CAS_LOGIN_URL, timeout=15)
+            lt = re.search(r'name="lt"\s+value="([^"]+)"', r.text)
+            ex = re.search(r'name="execution"\s+value="([^"]+)"', r.text)
+            ev = re.search(r'name="_eventId"\s+value="([^"]+)"', r.text)
 
-            # 1. Klik Masuk/Login di landing
-            try:
-                masuk_btn = WebDriverWait(driver, 10).until(EC.element_to_be_clickable(
-                    (By.XPATH, '//a[contains(text(),"Masuk") or contains(text(),"Login")]'
-                               '| //button[contains(text(),"Masuk") or contains(text(),"Login")]')
-                ))
-                masuk_btn.click()
-                time.sleep(2)
-            except Exception:
-                pass
+            payload = {
+                "username": PENS_NETID,
+                "password": PENS_PASSWORD,
+                "lt": lt.group(1) if lt else "",
+                "_eventId": ev.group(1) if ev else "submit",
+                "submit": "LOGIN"
+            }
+            if ex:
+                payload["execution"] = ex.group(1)
 
-            # 2. Opsi SSO Mahasiswa
-            try:
-                sso_btn = WebDriverWait(driver, 10).until(EC.element_to_be_clickable(
-                    (By.XPATH, '//*[contains(text(),"Dosen / Staff / Mahasiswa") or contains(text(),"SSO PENS")]'
-                               '/ancestor-or-self::a | //*[contains(text(),"Dosen / Staff / Mahasiswa")]'
-                               '/ancestor-or-self::button')
-                ))
-                sso_btn.click()
-                time.sleep(3)
-            except Exception:
-                pass
+            s.post(r.url, data=payload, allow_redirects=True, timeout=15)
 
-            # 3. Form CAS
-            netid_field = WebDriverWait(driver, 20).until(EC.presence_of_element_located(
-                (By.CSS_SELECTOR, 'input[name="username"], input[id="username"], '
-                                  'input[name="netid"], input[id="netid"], '
-                                  'input[type="text"]:not([name="lt"])')
-            ))
-            netid_field.clear()
-            netid_field.send_keys(PENS_NETID)
+            cookies = s.cookies.get_dict()
+            if "token" not in cookies:
+                log("Login CAS gagal: cookie token tidak ditemukan.")
+                return None
 
-            pass_field = driver.find_element(By.CSS_SELECTOR, 'input[name="password"], input[type="password"]')
-            pass_field.clear()
-            pass_field.send_keys(PENS_PASSWORD)
-
-            try:
-                submit_btn = driver.find_element(By.CSS_SELECTOR, 'input[type="submit"], button[type="submit"]')
-            except NoSuchElementException:
-                submit_btn = driver.find_element(By.XPATH, '//button | //input[@value="LOGIN"]')
-            submit_btn.click()
-
-            WebDriverWait(driver, 30).until(EC.url_contains("/mahasiswa"))
-            log("Login CAS berhasil!")
-
-            cookies = driver.get_cookies()
-            self.cached_cookies = {c['name']: c['value'] for c in cookies}
+            self.cached_cookies = cookies
             self.last_login_time = time.time()
 
-            # Ambil nomor mahasiswa dari validasi-token
-            try:
-                r = self._get_session().get(f"{BASE_URL}/api/auth/validasi-token", timeout=10)
-                if r.status_code == 200:
-                    self.mahasiswa_nomor = r.json().get("nomor")
-                    log(f"Mahasiswa nomor: {self.mahasiswa_nomor}")
-            except Exception as e:
-                log(f"Gagal ambil validasi-token: {e}")
+            r_tok = s.get(f"{BASE_URL}/api/auth/validasi-token", timeout=10)
+            if r_tok.status_code == 200:
+                self.mahasiswa_nomor = r_tok.json().get("nomor")
+                log(f"Login CAS berhasil! Mahasiswa nomor: {self.mahasiswa_nomor}")
+            else:
+                log("Login CAS berhasil, namun gagal validasi token.")
 
             return self.cached_cookies
         except Exception as e:
-            log(f"Login gagal: {e}")
+            log(f"Login CAS gagal: {e}")
             return None
-        finally:
-            driver.quit()
 
     def _ensure_session(self):
         # JWT token ETHOL berlaku 15 menit (900 detik); refresh tiap 12 menit agar tidak expired
@@ -158,7 +97,7 @@ class EtholClient:
         return True
 
     def check_active_attendance(self):
-        """Memeriksa semua matkul via Fast API (0.5 detik). Return list matkul yang terbuka."""
+        """Memeriksa semua matkul via Fast API (~0.5 detik). Return list matkul yang terbuka."""
         if not self._ensure_session():
             return []
 
@@ -200,7 +139,7 @@ class EtholClient:
         return opened_courses
 
     def execute_attendance(self, url_matkul, nama_matkul):
-        """Melakukan presensi langsung via API POST /api/presensi/mahasiswa (tanpa browser)."""
+        """Melakukan presensi langsung via API POST /api/presensi/mahasiswa."""
         log(f"Mengeksekusi presensi via API untuk: {nama_matkul}...")
         if not self._ensure_session() or not self.mahasiswa_nomor:
             log("Gagal mendapatkan sesi atau nomor mahasiswa.")
@@ -210,7 +149,6 @@ class EtholClient:
         kuliah_id = int(url_matkul.rstrip("/").split("/")[-1])
 
         try:
-            # 1. Ambil key sesi presensi aktif
             r_aktif = session.get(
                 f"{BASE_URL}/api/presensi/aktif-kuliah",
                 params={"kuliah": kuliah_id, "jenis_schema": 4},
@@ -235,7 +173,6 @@ class EtholClient:
             key = sesi.get("key")
             jenis_schema = sesi.get("jenisSchema", 4)
 
-            # 2. Ambil kuliah_asal
             kuliah_asal = kuliah_id
             try:
                 r_mk = session.get(
@@ -249,7 +186,6 @@ class EtholClient:
             except Exception:
                 pass
 
-            # 3. Kirim POST presensi mahasiswa
             payload = {
                 "kuliah": kuliah_id,
                 "jenis_schema": jenis_schema,
@@ -257,7 +193,6 @@ class EtholClient:
                 "key": key,
                 "kuliah_asal": kuliah_asal
             }
-            log(f"POST /api/presensi/mahasiswa payload: {payload}")
             r_post = session.post(f"{BASE_URL}/api/presensi/mahasiswa", json=payload, timeout=15)
             log(f"Response ({r_post.status_code}): {r_post.text}")
 
@@ -266,12 +201,11 @@ class EtholClient:
                 if res_json.get("sukses"):
                     log(f"Presensi BERHASIL via API untuk: {nama_matkul}! ({res_json.get('pesan', '')})")
                     return True
-                else:
-                    pesan = str(res_json.get("pesan", ""))
-                    log(f"Presensi ditolak API untuk {nama_matkul}: {pesan}")
-                    if "sudah" in pesan.lower():
-                        return True
-                    return False
+                pesan = str(res_json.get("pesan", ""))
+                log(f"Presensi ditolak API untuk {nama_matkul}: {pesan}")
+                if "sudah" in pesan.lower():
+                    return True
+                return False
 
             return False
         except Exception as e:
