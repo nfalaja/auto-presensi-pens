@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 ETHOL PENS Client
-Mengurus otentikasi CAS SSO, Fast API monitoring, dan eksekusi presensi via browser.
+Mengurus otentikasi CAS SSO, Fast API monitoring, dan eksekusi presensi langsung via API.
 """
 
 import os
@@ -14,11 +14,11 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.common.exceptions import NoSuchElementException
 from webdriver_manager.chrome import ChromeDriverManager
 
 from core.config import (
-    BASE_URL, LOGIN_URL, PENS_USERNAME, PENS_PASSWORD, PENS_NETID,
+    BASE_URL, LOGIN_URL, PENS_PASSWORD, PENS_NETID,
     OPERA_GX_PATH, load_matkul_list, LOG_FILE
 )
 
@@ -37,12 +37,20 @@ def log(msg):
 class EtholClient:
     def __init__(self):
         self.cached_cookies = {}
+        self.mahasiswa_nomor = None
+        self.last_login_time = 0
+
+    def _get_session(self):
+        s = requests.Session()
+        for k, v in self.cached_cookies.items():
+            s.cookies.set(k, v)
+        return s
 
     def make_driver(self):
         options = Options()
         if os.name == 'nt' and os.path.exists(OPERA_GX_PATH):
             options.binary_location = OPERA_GX_PATH
-        
+
         options.add_argument("--headless=new")
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
@@ -54,7 +62,6 @@ class EtholClient:
 
         try:
             if os.name == 'nt':
-                # Driver untuk Opera GX lokal
                 service = Service(ChromeDriverManager(driver_version="155.0.8059.85").install())
             else:
                 service = Service(ChromeDriverManager().install())
@@ -66,12 +73,11 @@ class EtholClient:
         return driver
 
     def refresh_session(self):
-        """Melakukan login ke CAS SSO PENS dan memperbarui cookie session"""
+        """Melakukan login ke CAS SSO PENS dan memperbarui cookie session + nomor mahasiswa"""
         log("Memperbarui sesi login CAS PENS...")
         driver = self.make_driver()
         try:
             driver.get(LOGIN_URL)
-            wait = WebDriverWait(driver, 20)
 
             # 1. Klik Masuk/Login di landing
             try:
@@ -120,6 +126,17 @@ class EtholClient:
 
             cookies = driver.get_cookies()
             self.cached_cookies = {c['name']: c['value'] for c in cookies}
+            self.last_login_time = time.time()
+
+            # Ambil nomor mahasiswa dari validasi-token
+            try:
+                r = self._get_session().get(f"{BASE_URL}/api/auth/validasi-token", timeout=10)
+                if r.status_code == 200:
+                    self.mahasiswa_nomor = r.json().get("nomor")
+                    log(f"Mahasiswa nomor: {self.mahasiswa_nomor}")
+            except Exception as e:
+                log(f"Gagal ambil validasi-token: {e}")
+
             return self.cached_cookies
         except Exception as e:
             log(f"Login gagal: {e}")
@@ -127,20 +144,29 @@ class EtholClient:
         finally:
             driver.quit()
 
+    def _ensure_session(self):
+        # JWT token ETHOL berlaku 15 menit (900 detik); refresh tiap 12 menit agar tidak expired
+        if not self.cached_cookies or 'token' not in self.cached_cookies or (time.time() - self.last_login_time) > 720:
+            return bool(self.refresh_session())
+        if not self.mahasiswa_nomor:
+            try:
+                r = self._get_session().get(f"{BASE_URL}/api/auth/validasi-token", timeout=10)
+                if r.status_code == 200:
+                    self.mahasiswa_nomor = r.json().get("nomor")
+            except Exception:
+                pass
+        return True
+
     def check_active_attendance(self):
         """Memeriksa semua matkul via Fast API (0.5 detik). Return list matkul yang terbuka."""
-        if not self.cached_cookies or 'token' not in self.cached_cookies:
-            if not self.refresh_session():
-                return []
+        if not self._ensure_session():
+            return []
 
         matkul_list = load_matkul_list()
         if not matkul_list:
             return []
 
-        session = requests.Session()
-        for k, v in self.cached_cookies.items():
-            session.cookies.set(k, v)
-
+        session = self._get_session()
         opened_courses = []
 
         for item in matkul_list:
@@ -157,13 +183,16 @@ class EtholClient:
 
                 data = r.json()
                 if isinstance(data, list) and len(data) > 0:
-                    session_id = data[0].get("nomor", str(kuliah_id))
+                    sesi = data[0]
+                    session_key = sesi.get("key", str(kuliah_id))
                     opened_courses.append({
                         "id": kuliah_id,
-                        "session_id": session_id,
+                        "session_id": session_key,
+                        "key": session_key,
+                        "jenis_schema": sesi.get("jenisSchema", 4),
                         "title": title,
                         "url": url,
-                        "raw_data": data[0]
+                        "raw_data": sesi
                     })
             except Exception:
                 pass
@@ -171,89 +200,80 @@ class EtholClient:
         return opened_courses
 
     def execute_attendance(self, url_matkul, nama_matkul):
-        """Membuka halaman matkul via browser dan mengklik tombol presensi"""
-        log(f"Mengeksekusi presensi untuk: {nama_matkul}...")
-        driver = self.make_driver()
+        """Melakukan presensi langsung via API POST /api/presensi/mahasiswa (tanpa browser)."""
+        log(f"Mengeksekusi presensi via API untuk: {nama_matkul}...")
+        if not self._ensure_session() or not self.mahasiswa_nomor:
+            log("Gagal mendapatkan sesi atau nomor mahasiswa.")
+            return False
+
+        session = self._get_session()
+        kuliah_id = int(url_matkul.rstrip("/").split("/")[-1])
+
         try:
-            driver.get(BASE_URL)
-            for k, v in self.cached_cookies.items():
-                try:
-                    driver.add_cookie({"name": k, "value": v, "domain": "ethol.pens.ac.id", "path": "/"})
-                except Exception:
-                    pass
-
-            driver.get(url_matkul)
-            time.sleep(3)
-
-            # Jika ter-redirect ke login (cookie tidak valid/expired), login ulang di browser ini
-            if "/mahasiswa" not in driver.current_url:
-                log(f"Sesi tidak valid di browser (URL: {driver.current_url}), melakukan login ulang...")
-                driver.quit()
+            # 1. Ambil key sesi presensi aktif
+            r_aktif = session.get(
+                f"{BASE_URL}/api/presensi/aktif-kuliah",
+                params={"kuliah": kuliah_id, "jenis_schema": 4},
+                timeout=10
+            )
+            if r_aktif.status_code in [401, 403]:
                 if not self.refresh_session():
                     return False
-                driver = self.make_driver()
-                driver.get(BASE_URL)
-                for k, v in self.cached_cookies.items():
-                    try:
-                        driver.add_cookie({"name": k, "value": v, "domain": "ethol.pens.ac.id", "path": "/"})
-                    except Exception:
-                        pass
-                driver.get(url_matkul)
-                time.sleep(3)
-
-            buttons = driver.find_elements(By.XPATH, "//button[contains(normalize-space(), 'Presensi') and not(contains(., 'Aturan'))]")
-            if not buttons:
-                log("Tombol presensi tidak ditemukan.")
-                return False
-
-            btn = buttons[0]
-            disabled = btn.get_attribute("disabled")
-            btn_class = (btn.get_attribute("class") or "").lower()
-
-            if (disabled is not None and str(disabled).lower() in ["true", "disabled"]) or ("lock" in btn_class):
-                log(f"Presensi untuk {nama_matkul} masih terkunci.")
-                return False
-
-            btn.click()
-            time.sleep(3)
-
-            # Konfirmasi modal jika ada (support Tailwind modal, SweetAlert2, maupun form biasa)
-            try:
-                dialog_btns = driver.find_elements(
-                    By.XPATH,
-                    "//div[@role='dialog']//button | //div[contains(@class,'swal2')]//button | //button[@type='submit']"
+                session = self._get_session()
+                r_aktif = session.get(
+                    f"{BASE_URL}/api/presensi/aktif-kuliah",
+                    params={"kuliah": kuliah_id, "jenis_schema": 4},
+                    timeout=10
                 )
-                for c_btn in dialog_btns:
-                    if c_btn.is_displayed() and c_btn.is_enabled():
-                        teks_btn = c_btn.text.strip().lower()
-                        if any(k in teks_btn for k in ["ya", "ok", "simpan", "hadir", "submit", "konfirmasi", "confirm", "presensi"]):
-                            c_btn.click()
-                            time.sleep(3)
-                            break
+
+            aktif_list = r_aktif.json()
+            if not isinstance(aktif_list, list) or len(aktif_list) == 0:
+                log(f"Sesi presensi {nama_matkul} sudah tidak aktif / ditutup.")
+                return False
+
+            sesi = aktif_list[0]
+            key = sesi.get("key")
+            jenis_schema = sesi.get("jenisSchema", 4)
+
+            # 2. Ambil kuliah_asal
+            kuliah_asal = kuliah_id
+            try:
+                r_mk = session.get(
+                    f"{BASE_URL}/api/kuliah/by-kuliah-js",
+                    params={"kuliah": kuliah_id, "jenisSchema": jenis_schema},
+                    timeout=10
+                )
+                mk_data = r_mk.json()
+                if isinstance(mk_data, list) and len(mk_data) > 0:
+                    kuliah_asal = mk_data[0].get("kuliah_asal", kuliah_id)
             except Exception:
                 pass
 
-            # Verifikasi apakah tombol presensi sekarang sudah terkunci / disabled
-            try:
-                driver.refresh()
-                time.sleep(3)
-                after_btns = driver.find_elements(By.XPATH, "//button[contains(normalize-space(), 'Presensi') and not(contains(., 'Aturan'))]")
-                if after_btns:
-                    after_dis = after_btns[0].get_attribute("disabled")
-                    after_cls = (after_btns[0].get_attribute("class") or "").lower()
-                    if (after_dis is not None and str(after_dis).lower() in ["true", "disabled"]) or ("lock" in after_cls):
-                        log(f"Presensi TERVERIFIKASI berhasil untuk: {nama_matkul}!")
-                        return True
-                    else:
-                        log(f"PERINGATAN: Tombol presensi {nama_matkul} masih aktif setelah diklik! Kemungkinan presensi belum tercatat.")
-                        return False
-            except Exception as e:
-                log(f"Gagal memverifikasi status setelah klik: {e}")
+            # 3. Kirim POST presensi mahasiswa
+            payload = {
+                "kuliah": kuliah_id,
+                "jenis_schema": jenis_schema,
+                "mahasiswa": self.mahasiswa_nomor,
+                "key": key,
+                "kuliah_asal": kuliah_asal
+            }
+            log(f"POST /api/presensi/mahasiswa payload: {payload}")
+            r_post = session.post(f"{BASE_URL}/api/presensi/mahasiswa", json=payload, timeout=15)
+            log(f"Response ({r_post.status_code}): {r_post.text}")
 
-            log(f"Presensi selesai diklik untuk: {nama_matkul} (verifikasi tidak pasti).")
-            return True
-        except Exception as e:
-            log(f"Gagal melakukan presensi: {e}")
+            if r_post.status_code == 200:
+                res_json = r_post.json()
+                if res_json.get("sukses"):
+                    log(f"Presensi BERHASIL via API untuk: {nama_matkul}! ({res_json.get('pesan', '')})")
+                    return True
+                else:
+                    pesan = str(res_json.get("pesan", ""))
+                    log(f"Presensi ditolak API untuk {nama_matkul}: {pesan}")
+                    if "sudah" in pesan.lower():
+                        return True
+                    return False
+
             return False
-        finally:
-            driver.quit()
+        except Exception as e:
+            log(f"Error execute_attendance API: {e}")
+            return False

@@ -212,10 +212,40 @@ def requests_get(url, params):
         return None
 
 
+def acquire_single_instance_lock():
+    """Pastikan hanya 1 proses main.py yang berjalan di mesin yang sama."""
+    lock_file = os.path.join(BASE_DIR, "main.lock")
+    if os.path.exists(lock_file):
+        try:
+            with open(lock_file, "r") as f:
+                old_pid = int(f.read().strip())
+            # Cek apakah PID masih hidup
+            if os.name == 'nt':
+                import subprocess
+                out = subprocess.check_output(f'tasklist /FI "PID eq {old_pid}"', shell=True).decode(errors="ignore")
+                if str(old_pid) in out and "python" in out.lower():
+                    return False
+            else:
+                os.kill(old_pid, 0)
+                return False
+        except Exception:
+            pass
+    try:
+        with open(lock_file, "w") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="PENS Auto Presensi Engine")
     parser.add_argument("--duration", type=int, default=None, help="Durasi berjalan dalam menit (opsional untuk Cloud)")
     args = parser.parse_args()
+
+    if not acquire_single_instance_lock():
+        log("Instance lain main.py sudah berjalan. Keluar untuk mencegah duplikasi.")
+        return
 
     log("Menjalankan PENS Auto Presensi System...")
 
